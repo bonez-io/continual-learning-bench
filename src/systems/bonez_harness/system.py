@@ -184,39 +184,69 @@ def _errors(events: list[dict[str, Any]]) -> list[str]:
 
 
 class _Ledger:
-    """Spend shared by every run process of a pilot, in one locked file: `{"usd": total}`."""
+    """Spend shared by every run process of a pilot, in one locked JSON file.
 
-    def __init__(self, path: Optional[str], cap: Optional[float]) -> None:
+    `{"agent_usd": <the harness turns' own cost>, "server_usd": {<run_key>: <that run's server-side cost>},
+    "total_usd": ..., "updated_at": ...}`. Agent spend is added turn by turn; a run's server spend (capture review,
+    session learner: what the product spends on the run's sessions after the turn) is SET from `server_cost_cmd`,
+    which reads it after the fact. The cap applies to the total, less a reserve for server spend not yet reported.
+    """
+
+    def __init__(
+        self, path: Optional[str], cap: Optional[float], reserve: float = 0.0
+    ) -> None:
         self.path = Path(path) if path else None
         self.cap = cap
+        self.reserve = reserve
 
-    def _update(self, delta: float) -> float:
+    def _update(
+        self, *, agent_delta: float = 0.0, server: tuple[str, float] | None = None
+    ) -> dict:
         if self.path is None:
-            return 0.0
+            return {"agent_usd": 0.0, "server_usd": {}, "total_usd": 0.0}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a+", encoding="utf-8") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
             fh.seek(0)
             raw = fh.read().strip()
-            total = float(json.loads(raw)["usd"]) if raw else 0.0
-            if delta:
-                total += delta
+            state = json.loads(raw) if raw else {}
+            state.setdefault("agent_usd", 0.0)
+            state.setdefault("server_usd", {})
+            if agent_delta or server is not None:
+                state["agent_usd"] = round(float(state["agent_usd"]) + agent_delta, 6)
+                if server is not None:
+                    state["server_usd"][server[0]] = round(server[1], 6)
+                state["total_usd"] = round(
+                    state["agent_usd"] + sum(state["server_usd"].values()), 6
+                )
+                state["updated_at"] = time.time()
                 fh.seek(0)
                 fh.truncate()
-                fh.write(
-                    json.dumps({"usd": round(total, 6), "updated_at": time.time()})
-                )
+                fh.write(json.dumps(state))
+            state["total_usd"] = round(
+                float(state["agent_usd"]) + sum(state["server_usd"].values()), 6
+            )
             fcntl.flock(fh, fcntl.LOCK_UN)
-        return total
+        return state
+
+    def total(self) -> float:
+        return float(self._update()["total_usd"])
 
     def check(self) -> None:
-        if self.cap is not None and self._update(0.0) >= self.cap:
+        if self.cap is None:
+            return
+        total = self.total()
+        if total + self.reserve >= self.cap:
             raise BudgetExceeded(
-                f"pilot spend ledger {self.path} is at or over the ${self.cap:.2f} cap"
+                f"pilot spend ledger {self.path}: ${total:.2f} spent (agent + server) plus a "
+                f"${self.reserve:.2f} reserve reaches the ${self.cap:.2f} cap"
             )
 
     def add(self, usd: float) -> float:
-        return self._update(usd)
+        return float(self._update(agent_delta=usd)["total_usd"])
+
+    def set_server(self, run_key: str, usd: float) -> float:
+        return float(self._update(server=(run_key, usd))["total_usd"])
 
 
 @register_system("bonez_harness")
@@ -241,6 +271,10 @@ class BonezHarnessSystem(ContinualLearningSystem):
         budget_usd: Optional[float] = None,
         budget_file: Optional[str] = None,
         probe_interval_s: float = 60.0,
+        retry_backoff_s: float = 15.0,
+        server_cost_cmd: Optional[str] = None,
+        server_cost_interval_s: float = 120.0,
+        budget_reserve_usd: float = 3.0,
         notes: Optional[dict[str, Any]] = None,
     ):
         if isinstance(memory, str):
@@ -278,8 +312,16 @@ class BonezHarnessSystem(ContinualLearningSystem):
         self._ledger = _Ledger(
             budget_file or os.environ.get("CLB_BONEZ_BUDGET_FILE"),
             float(cap) if cap else None,
+            reserve=float(budget_reserve_usd),
         )
+        self._server_cost_cmd = server_cost_cmd or os.environ.get(
+            "CLB_BONEZ_SERVER_COST_CMD"
+        )
+        self._server_cost_interval = float(server_cost_interval_s)
+        self._server_thread: threading.Thread | None = None
+        self._run_started_at = 0.0
         self._probe_interval = float(probe_interval_s)
+        self._retry_backoff = float(retry_backoff_s)
         self._notes = dict(notes or {})
         self._harness_sha = self._git_sha()
 
@@ -375,6 +417,12 @@ class BonezHarnessSystem(ContinualLearningSystem):
             memory_off=not self._memory,
         )
         self._probe_stop = threading.Event()
+        self._run_started_at = time.time()
+        if self._server_cost_cmd:
+            self._server_thread = threading.Thread(
+                target=self._server_cost_loop, name="bonez-server-cost", daemon=True
+            )
+            self._server_thread.start()
         if self._probe_interval > 0:
             self._probe_thread = threading.Thread(
                 target=self._probe_loop, name="bonez-recall-probe", daemon=True
@@ -387,14 +435,57 @@ class BonezHarnessSystem(ContinualLearningSystem):
         if self._probe_thread is not None:
             self._probe_thread.join(timeout=30)
             self._probe_thread = None
+        if self._server_thread is not None:
+            self._server_thread.join(timeout=30)
+            self._server_thread = None
+            self._read_server_cost(final=True)
         if self._proxy is not None:
             self._proxy.close()
             self._proxy = None
 
     def reset(self) -> None:
+        # The new run (and its scope) starts on the next respond(): a reset never followed by a turn costs no scope.
         self._stop_run()
         self._reset_run_state()
-        self._start_run()
+
+    # -- server-side cost ------------------------------------------------------------------------
+
+    def _read_server_cost(self, *, final: bool = False) -> None:
+        """What this run has cost, from `server_cost_cmd` (placeholders `{org}`, `{since}`, `{turns}`): its own agent
+        turns plus what the product spent on its org beyond the turns (capture review, session learner). SET in the
+        shared ledger under this run's key, and logged to `server_cost.jsonl`."""
+        if not self._server_cost_cmd or not self._scope.get("org_id"):
+            return
+        cmd = (
+            self._server_cost_cmd.replace("{org}", str(self._scope["org_id"]))
+            .replace("{since}", str(int(self._run_started_at)))
+            .replace("{turns}", str(self._run_dir / "turns.jsonl"))
+        )
+        entry: dict[str, Any] = {"ts": time.time(), "final": final}
+        try:
+            proc = subprocess.run(
+                cmd, shell=True, capture_output=True, text=True, timeout=180
+            )
+            lines = [
+                ln for ln in proc.stdout.splitlines() if ln.strip().startswith("{")
+            ]
+            if proc.returncode != 0 or not lines:
+                raise RuntimeError(
+                    proc.stderr.strip()[-300:] or f"rc={proc.returncode}"
+                )
+            result = json.loads(lines[-1])
+            entry.update(result)
+            # The run's whole price from PostHog: its own agent turns (by harness session) and the org's server side.
+            run_usd = float(result.get("total_usd", result["usd"]))
+            entry["ledger_total_usd"] = self._ledger.set_server(self._run_key, run_usd)
+        except Exception as exc:  # noqa: BLE001 - a failed read leaves the last known value in the ledger
+            entry["error"] = f"{type(exc).__name__}: {exc}"[:500]
+        with open(self._run_dir / "server_cost.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, default=str) + "\n")
+
+    def _server_cost_loop(self) -> None:
+        while not self._probe_stop.wait(self._server_cost_interval):
+            self._read_server_cost()
 
     # -- the recall probe ------------------------------------------------------------------------
 
@@ -519,11 +610,13 @@ class BonezHarnessSystem(ContinualLearningSystem):
     def _turn(
         self, message: str, *, kind: str, title: str | None = None
     ) -> dict[str, Any]:
-        """One `bonez run`, retried once on a failed exit or an error event. Records the turn either way."""
+        """One `bonez run`, tried up to 3 times on a failed exit or an error event. Records the turn either way."""
         self._ledger.check()
         attempts: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
-        for attempt in range(2):
+        for attempt in range(3):
+            if attempt:
+                time.sleep(self._retry_backoff * attempt)
             argv, cwd = self._command(message, title=title)
             started = time.time()
             try:
@@ -552,7 +645,11 @@ class BonezHarnessSystem(ContinualLearningSystem):
                 if not self._session_id and event.get("sessionID"):
                     self._session_id = str(event["sessionID"])
             self._spend += usage["cost_usd"]
-            total = self._ledger.add(usage["cost_usd"])
+            # With PostHog pricing on, the run's figure there already holds its turns; the harness's own cost (none
+            # for a `bench-*` alias) stays in the turn record only, so nothing counts twice.
+            total = self._ledger.add(
+                0.0 if self._server_cost_cmd else usage["cost_usd"]
+            )
             attempts.append(
                 {
                     "attempt": attempt,
@@ -589,8 +686,10 @@ class BonezHarnessSystem(ContinualLearningSystem):
         self._turns += 1
         last = attempts[-1]
         if last["rc"] != 0 or last["errors"]:
+            # The runner scores a RuntimeError with this prefix as a zero-credit crash of the issue, not of the run.
             raise RuntimeError(
-                f"bonez run failed after retry: rc={last['rc']} errors={last['errors'][:2]}"
+                f"LLM call failed: bonez run failed {len(attempts)} times: "
+                f"rc={last['rc']} errors={last['errors'][:2]}"
             )
         return record
 
@@ -652,7 +751,12 @@ class BonezHarnessSystem(ContinualLearningSystem):
                 ]
             )
             fixed = self._turn(repair, kind="repair")
-            action = _parse_action_text(fixed["reply"], query.response_schema)
+            try:
+                action = _parse_action_text(fixed["reply"], query.response_schema)
+            except Exception as repair_exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"LLM call failed: reply invalid after repair: {repair_exc}"
+                ) from repair_exc
         self._pending_feedback = None
         self._interaction_count += 1
         if self._session_id:

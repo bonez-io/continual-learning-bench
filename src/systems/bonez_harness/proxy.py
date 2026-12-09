@@ -171,7 +171,6 @@ class GatewayProxy:
                 if canned is not None:
                     status, payload = canned
                     raw = json.dumps(payload).encode("utf-8")
-                    self._send(status, [("Content-Type", "application/json")], raw)
                     entry.update(
                         status=status,
                         intercepted=True,
@@ -179,7 +178,9 @@ class GatewayProxy:
                     )
                     if recorded:
                         entry["response"] = payload
+                    # Logged before the reply, so a caller holding its answer finds the exchange recorded.
                     proxy.record(entry)
+                    self._send(status, [("Content-Type", "application/json")], raw)
                     return
 
                 up = proxy.upstream
@@ -195,6 +196,7 @@ class GatewayProxy:
                     if k.lower() not in _HOP_BY_HOP
                 }
                 headers["Host"] = up.netloc
+                logged = False
                 try:
                     conn.request(
                         self.command,
@@ -210,14 +212,21 @@ class GatewayProxy:
                         return
                     raw = resp.read()
                     raw = proxy._rewrite(path, resp.status, raw)
-                    self._send(resp.status, resp_headers, raw)
                     entry["status"] = resp.status
                     if recorded:
                         entry["response"] = _clip(raw)
                         if proxy.memory_off and path.startswith("/memory/seed"):
                             entry["rewritten"] = True
+                    entry["ms"] = int((time.time() - started) * 1000)
+                    proxy.record(entry)
+                    logged = True
+                    self._send(resp.status, resp_headers, raw)
                 except Exception as exc:  # noqa: BLE001 - an upstream failure is answered, recorded and survived
-                    entry.update(status=502, error=f"{type(exc).__name__}: {exc}")
+                    if not logged:
+                        entry.update(status=502, error=f"{type(exc).__name__}: {exc}")
+                        entry["ms"] = int((time.time() - started) * 1000)
+                        proxy.record(entry)
+                        logged = True
                     try:
                         self._send(
                             502,
@@ -228,8 +237,9 @@ class GatewayProxy:
                         pass
                 finally:
                     conn.close()
-                    entry["ms"] = int((time.time() - started) * 1000)
-                    proxy.record(entry)
+                    if not logged:
+                        entry["ms"] = int((time.time() - started) * 1000)
+                        proxy.record(entry)
 
             def _stream(
                 self,

@@ -135,3 +135,107 @@ def test_proxy_memory_on_forwards_unchanged(tmp_path):
     finally:
         proxy.close()
         server.shutdown()
+
+
+def _fake_bonez(tmp_path, *, fail: bool):
+    calls = tmp_path / "calls.txt"
+    script = tmp_path / "bonez"
+    if fail:
+        body = 'echo \'{"type":"error","sessionID":"ses_f","error":"Something went wrong"}\'\nexit 1\n'
+    else:
+        reply = json.dumps(
+            {
+                "type": "text",
+                "sessionID": "ses_ok",
+                "part": {"text": '{"thought": "t", "command": "ls"}'},
+            }
+        )
+        body = f"echo '{reply}'\n"
+    script.write_text(f'#!/bin/sh\necho call >> "{calls}"\n{body}')
+    script.chmod(0o755)
+    scope = tmp_path / "scope.sh"
+    scope.write_text(
+        "#!/bin/sh\n"
+        f'echo x >> "{tmp_path / "scopes.txt"}"\n'
+        'echo \'{"gateway_url": "http://127.0.0.1:9", "conductor_url": "http://127.0.0.1:9", '
+        '"token": "t", "org_id": "org_test", "expires_at": 9999999999}\'\n'
+    )
+    scope.chmod(0o755)
+    return script, scope, calls
+
+
+def _system(tmp_path, *, fail: bool):
+    script, scope, calls = _fake_bonez(tmp_path, fail=fail)
+    system = bh.BonezHarnessSystem(
+        model="bonez/test",
+        scope_cmd=str(scope),
+        bonez_bin=str(script),
+        trace_dir=str(tmp_path / "traces"),
+        probe_interval_s=0,
+        retry_backoff_s=0,
+    )
+    return system, calls
+
+
+def _query(prompt="Repository: jd/tenacity\nFix it."):
+    from src.interface import Query
+    from src.tasks.codebase_adaptation.task import BashCommandResponse
+
+    return Query(
+        prompt=prompt,
+        response_schema=BashCommandResponse,
+        instance_id="i1",
+        instance_index=0,
+    )
+
+
+def test_a_failed_turn_is_a_zero_credit_crash_not_a_run_failure(tmp_path):
+    from src.runtime.runner import _is_recoverable_system_response_error
+
+    system, calls = _system(tmp_path, fail=True)
+    try:
+        system.respond(_query())
+    except RuntimeError as exc:
+        assert _is_recoverable_system_response_error(exc)
+    else:
+        raise AssertionError("a failing bonez run must raise")
+    finally:
+        system._stop_run()
+    assert len(calls.read_text().splitlines()) == 3
+
+
+def test_reset_starts_no_scope_until_the_next_turn(tmp_path):
+    system, _ = _system(tmp_path, fail=False)
+    try:
+        system.reset()
+        system.reset()
+        assert not (tmp_path / "scopes.txt").exists()
+        action = system.respond(_query()).action
+        assert action.command == "ls"
+        assert len((tmp_path / "scopes.txt").read_text().splitlines()) == 1
+    finally:
+        system._stop_run()
+
+
+def test_ledger_caps_agent_plus_server_spend_with_a_reserve(tmp_path):
+    ledger = bh._Ledger(str(tmp_path / "ledger.json"), cap=10.0, reserve=2.0)
+    ledger.add(3.0)
+    ledger.set_server("run-a", 1.0)
+    ledger.set_server("run-a", 2.5)  # a later read replaces the run's figure
+    ledger.set_server("run-b", 1.0)
+    assert ledger.total() == 6.5
+    ledger.check()
+    ledger.add(0.6)
+    try:
+        ledger.check()  # 7.1 spent + 2.0 reserve is under the 10.0 cap
+    except bh.BudgetExceeded:
+        raise AssertionError("under the cap")
+    ledger.add(1.0)
+    try:
+        ledger.check()
+    except bh.BudgetExceeded:
+        pass
+    else:
+        raise AssertionError("8.1 spent + 2.0 reserve reaches the 10.0 cap")
+    state = json.loads((tmp_path / "ledger.json").read_text())
+    assert state["server_usd"] == {"run-a": 2.5, "run-b": 1.0}

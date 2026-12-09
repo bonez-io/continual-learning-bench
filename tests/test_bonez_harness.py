@@ -239,3 +239,57 @@ def test_ledger_caps_agent_plus_server_spend_with_a_reserve(tmp_path):
         raise AssertionError("8.1 spent + 2.0 reserve reaches the 10.0 cap")
     state = json.loads((tmp_path / "ledger.json").read_text())
     assert state["server_usd"] == {"run-a": 2.5, "run-b": 1.0}
+
+
+def test_prepare_cmd_runs_once_per_instance_before_its_first_turn(tmp_path):
+    from src.interface import Observation
+
+    script, scope, calls = _fake_bonez(tmp_path, fail=False)
+    log = tmp_path / "prepared.txt"
+    system = bh.BonezHarnessSystem(
+        model="bonez/test",
+        scope_cmd=str(scope),
+        bonez_bin=str(script),
+        trace_dir=str(tmp_path / "traces"),
+        probe_interval_s=0,
+        retry_backoff_s=0,
+        prepare_cmd=f'echo "{{instance_id}} {{org}}" >> {log}; echo prepared >> {calls}',
+    )
+    try:
+        q1 = _query()
+        system.respond(q1)
+        system.respond(q1)
+        q2 = _query()
+        q2.instance_id, q2.instance_index = "i2", 1
+        system.observe(Observation(content="done", instance_complete=True), q2)
+        system.respond(q2)
+        assert log.read_text().splitlines() == ["i1 org_test", "i2 org_test"]
+        order = calls.read_text().splitlines()
+        assert order[0] == "prepared" and order.count("prepared") == 2
+        assert (
+            order.index("prepared", 1) < len(order) - 1
+        )  # i2 was prepared before its turn
+    finally:
+        system._stop_run()
+
+
+def test_a_failed_prepare_is_the_instance_crash(tmp_path):
+    from src.runtime.runner import _is_recoverable_system_response_error
+
+    script, scope, _ = _fake_bonez(tmp_path, fail=False)
+    system = bh.BonezHarnessSystem(
+        model="bonez/test",
+        scope_cmd=str(scope),
+        bonez_bin=str(script),
+        trace_dir=str(tmp_path / "traces"),
+        probe_interval_s=0,
+        prepare_cmd="exit 3",
+    )
+    try:
+        system.respond(_query())
+    except RuntimeError as exc:
+        assert _is_recoverable_system_response_error(exc)
+    else:
+        raise AssertionError("a failed prepare must raise")
+    finally:
+        system._stop_run()

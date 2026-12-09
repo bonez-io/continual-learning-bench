@@ -273,6 +273,8 @@ class BonezHarnessSystem(ContinualLearningSystem):
         probe_interval_s: float = 60.0,
         retry_backoff_s: float = 15.0,
         server_cost_cmd: Optional[str] = None,
+        prepare_cmd: Optional[str] = None,
+        prepare_timeout_s: float = 3600.0,
         server_cost_interval_s: float = 120.0,
         budget_reserve_usd: float = 3.0,
         notes: Optional[dict[str, Any]] = None,
@@ -314,6 +316,9 @@ class BonezHarnessSystem(ContinualLearningSystem):
             float(cap) if cap else None,
             reserve=float(budget_reserve_usd),
         )
+        self._prepare_cmd = prepare_cmd or os.environ.get("CLB_BONEZ_PREPARE_CMD")
+        self._prepare_timeout = float(prepare_timeout_s)
+        self._prepared: dict[str, dict[str, Any]] = {}
         self._server_cost_cmd = server_cost_cmd or os.environ.get(
             "CLB_BONEZ_SERVER_COST_CMD"
         )
@@ -353,6 +358,7 @@ class BonezHarnessSystem(ContinualLearningSystem):
             return None
 
     def _reset_run_state(self) -> None:
+        self._prepared = {}
         self._session_id: str | None = None
         self._instance: tuple[Any, Any] | None = None
         self._repo: str | None = None
@@ -723,12 +729,58 @@ class BonezHarnessSystem(ContinualLearningSystem):
         parts.append(schema_to_prompt_instruction(query.response_schema))
         return "\n".join(parts)
 
+    # -- the workspace before an instance --------------------------------------------------------
+
+    def _prepare(self, instance_id: str | None, *, where: str) -> dict[str, Any]:
+        """Run `prepare_cmd` for an instance before its first turn (placeholders `{instance_id}`, `{org}`, `{run_key}`):
+        what the org's workspace should hold for it, e.g. its repository at the instance's base commit. Both arms run
+        the same command. Once per instance; recorded in `prepare.jsonl`. A failure is that instance's crash."""
+        if not self._prepare_cmd or not instance_id or instance_id in self._prepared:
+            return self._prepared.get(instance_id or "", {})
+        cmd = (
+            self._prepare_cmd.replace("{instance_id}", instance_id)
+            .replace("{org}", str(self._scope.get("org_id", "")))
+            .replace("{run_key}", self._run_key)
+        )
+        started = time.time()
+        entry: dict[str, Any] = {
+            "ts": started,
+            "instance_id": instance_id,
+            "where": where,
+        }
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=self._prepare_timeout,
+            )
+            entry.update(
+                rc=proc.returncode,
+                stdout=proc.stdout[-4000:],
+                stderr=proc.stderr[-4000:],
+            )
+        except subprocess.TimeoutExpired:
+            entry.update(rc=-9, stderr=f"timed out after {self._prepare_timeout}s")
+        entry["seconds"] = round(time.time() - started, 2)
+        with open(self._run_dir / "prepare.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, default=str) + "\n")
+        self._prepared[instance_id] = entry
+        return entry
+
     def respond(self, query: Query) -> Response:
         if not self._started:
             self._start_run()
         key = (query.instance_id, query.instance_index)
         new_instance = key != self._instance
         if new_instance:
+            prepared = self._prepare(query.instance_id, where="respond")
+            if prepared.get("rc", 0) != 0:
+                # The runner scores this prefix as the instance's zero-credit crash (counted, reported separately).
+                raise RuntimeError(
+                    f"LLM call failed: prepare_cmd failed for {query.instance_id}: rc={prepared['rc']}"
+                )
             self._instance = key
             self._session_id = None
             match = _REPO_RE.search(query.prompt or "")
@@ -780,7 +832,6 @@ class BonezHarnessSystem(ContinualLearningSystem):
     def observe(
         self, observation: Observation, next_query: Optional[Query] = None
     ) -> None:
-        _ = next_query
         content = (observation.content or "").strip()
         if observation_marks_instance_complete(observation):
             if self._report_outcome and self._session_id:
@@ -794,6 +845,9 @@ class BonezHarnessSystem(ContinualLearningSystem):
                     logger.warning("outcome turn failed: %s", exc)
             self._session_id = None
             self._instance = None
+            # Prepare the next instance here, outside respond(): the benchmark times respond() as the agent's latency.
+            if next_query is not None and next_query.instance_id:
+                self._prepare(next_query.instance_id, where="observe")
         self._pending_feedback = content or None
 
     def get_run_artifacts(self) -> dict[str, Any]:
@@ -808,6 +862,14 @@ class BonezHarnessSystem(ContinualLearningSystem):
             "sessions": self._sessions,
             "turns": self._turns,
             "spend_usd": round(self._spend, 6),
+            "prepared": {
+                k: {
+                    "rc": v.get("rc"),
+                    "seconds": v.get("seconds"),
+                    "where": v.get("where"),
+                }
+                for k, v in self._prepared.items()
+            },
         }
 
     @property

@@ -293,3 +293,44 @@ def test_a_failed_prepare_is_the_instance_crash(tmp_path):
         raise AssertionError("a failed prepare must raise")
     finally:
         system._stop_run()
+
+
+def test_a_nul_byte_in_command_output_does_not_stop_the_run(tmp_path):
+    script, scope, calls = _fake_bonez(tmp_path, fail=False)
+    system = bh.BonezHarnessSystem(
+        model="bonez/test",
+        scope_cmd=str(scope),
+        bonez_bin=str(script),
+        trace_dir=str(tmp_path / "traces"),
+        probe_interval_s=0,
+        retry_backoff_s=0,
+    )
+    try:
+        action = system.respond(
+            _query("Repository: jd/tenacity\nOutput: PK\x03\x04\x00\x00 binary")
+        )
+        assert action.action.command == "ls"
+    finally:
+        system._stop_run()
+
+
+def test_a_process_that_cannot_start_is_the_instance_crash(tmp_path):
+    from src.runtime.runner import _is_recoverable_system_response_error
+
+    _, scope, _ = _fake_bonez(tmp_path, fail=False)
+    system = bh.BonezHarnessSystem(
+        model="bonez/test",
+        scope_cmd=str(scope),
+        bonez_bin=str(tmp_path / "no-such-bonez"),
+        trace_dir=str(tmp_path / "traces"),
+        probe_interval_s=0,
+        retry_backoff_s=0,
+    )
+    try:
+        system.respond(_query())
+    except RuntimeError as exc:
+        assert _is_recoverable_system_response_error(exc)
+    else:
+        raise AssertionError("must raise the instance crash")
+    finally:
+        system._stop_run()

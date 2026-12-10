@@ -618,6 +618,8 @@ class BonezHarnessSystem(ContinualLearningSystem):
     ) -> dict[str, Any]:
         """One `bonez run`, tried up to 3 times on a failed exit or an error event. Records the turn either way."""
         self._ledger.check()
+        # A process argument cannot hold a NUL byte (binary command output does); write it the way a terminal shows it.
+        message = message.replace("\x00", "\\0")
         attempts: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
         for attempt in range(3):
@@ -644,6 +646,14 @@ class BonezHarnessSystem(ContinualLearningSystem):
                     else (exc.stdout or "")
                 )
                 stderr = f"timed out after {self._turn_timeout}s"
+            except (OSError, ValueError) as exc:
+                # The process could not start (an argument the OS refuses, a missing binary): this turn fails, and
+                # after the retries the instance scores zero, instead of the whole run stopping.
+                rc, stdout, stderr = (
+                    -1,
+                    "",
+                    f"could not start bonez: {type(exc).__name__}: {exc}",
+                )
             events = _events(stdout)
             usage = _usage(events)
             errors = _errors(events)

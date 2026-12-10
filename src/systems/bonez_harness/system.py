@@ -272,6 +272,7 @@ class BonezHarnessSystem(ContinualLearningSystem):
         budget_file: Optional[str] = None,
         probe_interval_s: float = 60.0,
         retry_backoff_s: float = 15.0,
+        turn_attempts: int = 5,
         server_cost_cmd: Optional[str] = None,
         prepare_cmd: Optional[str] = None,
         prepare_timeout_s: float = 3600.0,
@@ -327,6 +328,7 @@ class BonezHarnessSystem(ContinualLearningSystem):
         self._run_started_at = 0.0
         self._probe_interval = float(probe_interval_s)
         self._retry_backoff = float(retry_backoff_s)
+        self._turn_attempts = max(1, int(turn_attempts))
         self._notes = dict(notes or {})
         self._harness_sha = self._git_sha()
 
@@ -616,15 +618,16 @@ class BonezHarnessSystem(ContinualLearningSystem):
     def _turn(
         self, message: str, *, kind: str, title: str | None = None
     ) -> dict[str, Any]:
-        """One `bonez run`, tried up to 3 times on a failed exit or an error event. Records the turn either way."""
+        """One `bonez run`, tried up to `turn_attempts` times on a failed exit or an error event. Records the turn either way."""
         self._ledger.check()
         # A process argument cannot hold a NUL byte (binary command output does); write it the way a terminal shows it.
         message = message.replace("\x00", "\\0")
         attempts: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
-        for attempt in range(3):
+        for attempt in range(self._turn_attempts):
             if attempt:
-                time.sleep(self._retry_backoff * attempt)
+                # 15, 30, 60, 120 s by default: a model provider's transient refusal can outlast a short burst.
+                time.sleep(self._retry_backoff * 2 ** (attempt - 1))
             argv, cwd = self._command(message, title=title)
             started = time.time()
             try:
@@ -680,6 +683,7 @@ class BonezHarnessSystem(ContinualLearningSystem):
             self._record_usage(usage)
             if rc == 0 and not errors:
                 break
+            self._keep_harness_log(f"turn-{self._turns:04d}-attempt-{attempt}")
             logger.warning(
                 "bonez run failed (rc=%s, errors=%s): %s", rc, errors[:2], stderr[-300:]
             )
@@ -708,6 +712,14 @@ class BonezHarnessSystem(ContinualLearningSystem):
                 f"rc={last['rc']} errors={last['errors'][:2]}"
             )
         return record
+
+    def _keep_harness_log(self, name: str) -> None:
+        """Copy the harness's own log after a failed turn: the next `bonez run` overwrites it."""
+        src = self._run_dir / "xdg" / "data" / "bonez" / "log" / "dev.log"
+        if src.exists():
+            dest = self._run_dir / "logs"
+            dest.mkdir(exist_ok=True)
+            shutil.copyfile(src, dest / f"{name}.log")
 
     def _record_usage(self, usage: dict[str, Any]) -> None:
         event = build_usage_event(

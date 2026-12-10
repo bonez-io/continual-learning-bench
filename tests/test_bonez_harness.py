@@ -201,7 +201,7 @@ def test_a_failed_turn_is_a_zero_credit_crash_not_a_run_failure(tmp_path):
         raise AssertionError("a failing bonez run must raise")
     finally:
         system._stop_run()
-    assert len(calls.read_text().splitlines()) == 3
+    assert len(calls.read_text().splitlines()) == 5
 
 
 def test_reset_starts_no_scope_until_the_next_turn(tmp_path):
